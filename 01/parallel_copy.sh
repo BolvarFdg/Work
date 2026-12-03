@@ -33,7 +33,14 @@ if [[ "${1:-}" == "--worker" ]]; then
     dsize=$(stat -c %s "$DST/$f") || exit 1
     [[ "$ssize" == "$dsize" ]] && tag="跳过"
   fi
-  [[ "$tag" == "跳过" ]] || cp --parents -t "$DST"/ "$f"
+  if [[ "$tag" == "完成" ]]; then
+    # 拷贝失败时立即打印原因，并记入失败清单，结束时统一汇总
+    if ! err=$(cp --parents -t "$DST"/ "$f" 2>&1); then
+      printf '[失败] %s: %s\n' "$f" "$err"
+      printf '%s\t%s\n' "$f" "$err" >> "$DONE_DIR/failed.list"
+      exit 1
+    fi
+  fi
   mkdir -p "$DONE_DIR"
   mktemp "$DONE_DIR/done.XXXXXX" >/dev/null   # 原子创建，天然并发安全
   n=$(find "$DONE_DIR" -type f | wc -l)
@@ -87,7 +94,17 @@ sync
 ELAPSED=$((SECONDS - T0))
 
 if (( XARGS_STATUS != 0 )); then
-  die "有文件拷贝失败（xargs 状态码 $XARGS_STATUS），重新执行本脚本会只补拷失败的文件"
+  log "有文件拷贝失败，以下为失败清单（文件 <TAB> 原因）："
+  if [[ -f "$DONE_DIR/failed.list" ]]; then
+    cat "$DONE_DIR/failed.list"
+  else
+    echo "  （没有记录到具体文件，xargs 状态码为 $XARGS_STATUS）"
+  fi
+  case "$XARGS_STATUS" in
+    126|127) log "提示: 状态码 $XARGS_STATUS 表示脚本无法被执行，请执行 chmod +x $SELF 后重试" ;;
+    124|125) log "提示: 状态码 $XARGS_STATUS 表示任务被中断或 xargs 自身出错，请检查上面 [失败] 开头的行" ;;
+  esac
+  die "重新执行本脚本会只补拷失败的文件"
 fi
 (( ELAPSED > 0 )) || ELAPSED=1
 log "拷贝完成，用时 ${ELAPSED}s，平均速度 $((NEED / ELAPSED / 1024 / 1024)) MB/s"
