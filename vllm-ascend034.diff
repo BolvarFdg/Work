@@ -1,3 +1,257 @@
+diff --git a/tests/ut/attention/test_attention_sink.py b/tests/ut/attention/test_attention_sink.py
+new file mode 100644
+index 000000000..80f3fe29f
+--- /dev/null
++++ b/tests/ut/attention/test_attention_sink.py
+@@ -0,0 +1,248 @@
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# This file is a part of the vllm-ascend project.
++#
++
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import torch
++from vllm.v1.kv_cache_interface import FullAttentionSpec, SinkFullAttentionSpec
++
++from tests.ut.base import TestBase
++from vllm_ascend.attention.attention_sink import (
++    AscendStaticSinkAttentionBackend,
++    AscendStaticSinkAttentionBackendImpl,
++    AscendStaticSinkAttentionMetadataBuilder,
++)
++from vllm_ascend.attention.attention_v1 import (
++    AscendAttentionBackend,
++    AscendAttentionBackendImpl,
++    AscendAttentionMetadataBuilder,
++    AscendAttentionState,
++)
++from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
++
++SINK_LEN = 128
++BLOCK_SIZE = 128
++NUM_SINK_BLOCKS = SINK_LEN // BLOCK_SIZE
++HEAD_SIZE = 192
++HEAD_SIZE_V = 128
++NUM_KV_HEADS = 4
++
++
++class TestStaticSinkMetadataBuilder(TestBase):
++    def setUp(self):
++        self.mock_vllm_config = MagicMock()
++        self.mock_vllm_config.speculative_config = None
++        self.mock_vllm_config.parallel_config.prefill_context_parallel_size = 1
++        self.mock_vllm_config.model_config.max_model_len = 640
++        self.mock_vllm_config.model_config.runner_type = "generate"
++        self.mock_vllm_config.cache_config.block_size = BLOCK_SIZE
++        self.mock_vllm_config.scheduler_config.chunked_prefill_enabled = False
++        self.spec = SinkFullAttentionSpec(
++            block_size=BLOCK_SIZE,
++            num_kv_heads=NUM_KV_HEADS,
++            head_size=HEAD_SIZE,
++            head_size_v=HEAD_SIZE_V,
++            dtype=torch.bfloat16,
++            sink_len=SINK_LEN,
++        )
++        self.builder = AscendStaticSinkAttentionMetadataBuilder(self.spec, None, self.mock_vllm_config, "cpu:0")
++        # Rows 0..2 belong to requests, the rest are runner padding.
++        block_table = torch.zeros((5, 4), dtype=torch.int32)
++        block_table[:3] = torch.tensor([[7, 8, 9, 10], [11, 12, 0, 0], [13, 14, 15, 0]], dtype=torch.int32)
++        self.common = AscendCommonAttentionMetadata(
++            query_start_loc=torch.tensor([0, 2, 5, 9]),
++            query_start_loc_cpu=torch.tensor([0, 2, 5, 9]),
++            seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
++            seq_lens_cpu=torch.tensor([2, 3, 4]),
++            _seq_lens_cpu=torch.tensor([2, 3, 4]),
++            num_computed_tokens_cpu=torch.tensor([0, 0, 0]),
++            num_reqs=3,
++            num_actual_tokens=9,
++            max_query_len=4,
++            block_table_tensor=block_table,
++            slot_mapping=torch.arange(9, dtype=torch.int32),
++            causal=True,
++            actual_seq_lengths_q=[2, 3, 4],
++            attn_state=AscendAttentionState.PrefillNoCache,
++            max_seq_len=4,
++        )
++
++    def test_builder_requires_sink_spec(self):
++        with self.assertRaises(AssertionError):
++            AscendStaticSinkAttentionMetadataBuilder(
++                FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=HEAD_SIZE, dtype=torch.bfloat16),
++                None,
++                self.mock_vllm_config,
++                "cpu:0",
++            )
++
++    def test_add_sink_prefixes_sink_blocks_and_extends_lengths(self):
++        sink_common = self.builder._add_sink(self.common)
++
++        # The sink blocks 1..NUM_SINK_BLOCKS come first, then the request blocks.
++        request_block_table = self.common.block_table_tensor
++        expected_block_table = torch.zeros((3, NUM_SINK_BLOCKS + 4), dtype=torch.int32)
++        expected_block_table[:, :NUM_SINK_BLOCKS] = torch.arange(1, NUM_SINK_BLOCKS + 1, dtype=torch.int32).unsqueeze(1)
++        expected_block_table[:, NUM_SINK_BLOCKS:] = request_block_table[:3]
++        self.assertTrue(torch.equal(sink_common.block_table_tensor, expected_block_table))
++        # The buffer keeps every row of the runner's block table, and the sink
++        # prefix is written once for all of them.
++        self.assertEqual(self.builder.block_table_with_sink.shape, (5, NUM_SINK_BLOCKS + 4))
++        self.assertTrue(torch.equal(self.builder.block_table_with_sink[:, 0], torch.ones(5, dtype=torch.int32)))
++        for lengths in (
++            sink_common.seq_lens,
++            sink_common.seq_lens_cpu,
++            sink_common._seq_lens_cpu,
++        ):
++            self.assertTrue(torch.equal(lengths, torch.tensor([130, 131, 132])), lengths)
++        self.assertEqual(sink_common.max_seq_len, SINK_LEN + 4)
++        self.assertEqual(sink_common.attn_state, AscendAttentionState.PrefillCacheHit)
++        # Fields that describe the query tokens are not changed.
++        self.assertIs(sink_common.query_start_loc, self.common.query_start_loc)
++        self.assertIs(sink_common.slot_mapping, self.common.slot_mapping)
++        self.assertIs(sink_common.num_computed_tokens_cpu, self.common.num_computed_tokens_cpu)
++
++    def test_add_sink_keeps_other_states_and_none_fields(self):
++        for state in (
++            AscendAttentionState.PrefillCacheHit,
++            AscendAttentionState.DecodeOnly,
++            AscendAttentionState.ChunkedPrefill,
++        ):
++            with self.subTest(state=state):
++                common = self.common.replace(attn_state=state, _seq_lens_cpu=None)
++                sink_common = self.builder._add_sink(common)
++                self.assertEqual(sink_common.attn_state, state)
++                self.assertIsNone(sink_common._seq_lens_cpu)
++
++    def test_add_sink_does_not_modify_shared_metadata(self):
++        original_block_table = self.common.block_table_tensor.clone()
++
++        self.builder._add_sink(self.common)
++
++        self.assertTrue(torch.equal(self.common.block_table_tensor, original_block_table))
++        self.assertTrue(torch.equal(self.common.seq_lens, torch.tensor([2, 3, 4])))
++        self.assertEqual(self.common.max_seq_len, 4)
++        self.assertEqual(self.common.attn_state, AscendAttentionState.PrefillNoCache)
++
++    def test_sink_block_table_buffer_is_reused(self):
++        self.builder._add_sink(self.common)
++        buffer = self.builder.block_table_with_sink
++
++        # A smaller batch reuses the same buffer so captured graphs stay valid.
++        smaller = self.common.replace(num_reqs=2)
++        sink_common = self.builder._add_sink(smaller)
++        self.assertIs(self.builder.block_table_with_sink, buffer)
++        self.assertEqual(sink_common.block_table_tensor.shape[0], 2)
++
++    def test_build_reads_sink_tokens_through_the_block_table(self):
++        attn_metadata = self.builder.build(0, self.common)
++
++        self.assertEqual(attn_metadata.attn_state, AscendAttentionState.PrefillCacheHit)
++        self.assertEqual(attn_metadata.seq_lens_list, [SINK_LEN + 2, SINK_LEN + 3, SINK_LEN + 4])
++        # Query offsets stay those of the request tokens.
++        self.assertEqual(attn_metadata.actual_seq_lengths_q, [2, 5, 9])
++        self.assertTrue(
++            torch.equal(
++                attn_metadata.block_tables[0],
++                torch.tensor([1, 7, 8, 9, 10], dtype=torch.int32),
++            )
++        )
++        self.assertEqual(attn_metadata.block_tables.shape[0], 3)
++
++    def test_build_pads_the_dummy_request_with_null_blocks(self):
++        # A padded multi-token decode batch carries more query tokens than
++        # request rows. The dummy requests read block 0 (the null block).
++        padded_common = self.common.replace(
++            attn_state=AscendAttentionState.DecodeOnly,
++            query_start_loc=torch.tensor([0, 2, 4, 6, 8]),
++            query_start_loc_cpu=torch.tensor([0, 2, 4, 6, 8]),
++            max_query_len=2,
++            num_input_tokens=9,
++        )
++
++        attn_metadata = self.builder.build(0, padded_common)
++
++        self.assertEqual(attn_metadata.seq_lens_list, [SINK_LEN + 2, SINK_LEN + 3, SINK_LEN + 4, 1])
++        self.assertEqual(attn_metadata.block_tables.shape[0], 4)
++        self.assertTrue(torch.equal(attn_metadata.block_tables[3], torch.tensor([0, 0, 0, 0, 0], dtype=torch.int32)))
++
++    def test_build_keeps_decode_only_state(self):
++        decode_common = self.common.replace(
++            attn_state=AscendAttentionState.DecodeOnly,
++            seq_lens_cpu_upper_bound=torch.tensor([2, 3, 4]),
++        )
++
++        attn_metadata = self.builder.build(0, decode_common)
++
++        self.assertEqual(attn_metadata.attn_state, AscendAttentionState.DecodeOnly)
++        self.assertEqual(attn_metadata.seq_lens_list, [SINK_LEN + 2, SINK_LEN + 3, SINK_LEN + 4])
++
++
++class TestStaticSinkBackend(TestBase):
++    def test_uses_its_own_builder_and_impl(self):
++        self.assertEqual(AscendStaticSinkAttentionBackend.get_builder_cls(), AscendStaticSinkAttentionMetadataBuilder)
++        self.assertEqual(AscendStaticSinkAttentionBackend.get_impl_cls(), AscendStaticSinkAttentionBackendImpl)
++        self.assertTrue(issubclass(AscendStaticSinkAttentionMetadataBuilder, AscendAttentionMetadataBuilder))
++        self.assertTrue(issubclass(AscendStaticSinkAttentionBackendImpl, AscendAttentionBackendImpl))
++
++    def test_base_backend_selects_sink_backend(self):
++        self.assertEqual(AscendAttentionBackend.get_static_sink_backend_cls(SINK_LEN), AscendStaticSinkAttentionBackend)
++
++    def test_sink_backend_does_not_opt_into_base_only_features(self):
++        # PCP and paged attention are validated for the base backend only.
++        self.assertFalse(AscendStaticSinkAttentionBackend.supports_pcp())
++
++    def test_forward_impl_always_uses_fia(self):
++        impl = AscendStaticSinkAttentionBackendImpl.__new__(AscendStaticSinkAttentionBackendImpl)
++        impl.forward_fused_infer_attention = MagicMock(return_value=torch.ones(2, 4, HEAD_SIZE_V))
++        impl.forward_paged_attention = MagicMock()
++        kv_cache = (torch.zeros(1), torch.zeros(1))
++        output = torch.zeros(2, 4, HEAD_SIZE_V)
++
++        # A single-token decode would take the paged attention path in the base impl.
++        attn_metadata = SimpleNamespace(
++            num_actual_tokens=1,
++            attn_state=AscendAttentionState.DecodeOnly,
++        )
++        impl.forward_impl(None, None, None, kv_cache, attn_metadata, output)
++        impl.forward_fused_infer_attention.assert_called_once_with(None, None, None, attn_metadata, output, kv_cache)
++        impl.forward_paged_attention.assert_not_called()
++
++    def test_forward_impl_zeroes_empty_batch(self):
++        impl = AscendStaticSinkAttentionBackendImpl.__new__(AscendStaticSinkAttentionBackendImpl)
++        impl.forward_fused_infer_attention = MagicMock()
++        output = torch.ones(2, 4, HEAD_SIZE_V)
++
++        result = impl.forward_impl(
++            None, None, None, (torch.zeros(1), torch.zeros(1)), SimpleNamespace(num_actual_tokens=0), output
++        )
++
++        self.assertTrue(torch.equal(result, torch.zeros_like(output)))
++        impl.forward_fused_infer_attention.assert_not_called()
++
++
++class TestSplitKvCacheBytes(TestBase):
++    def test_split_is_exact_for_unequal_head_sizes(self):
++        from vllm_ascend.worker.v2.attn_utils import _split_kv_cache_bytes
++
++        for num_blocks in (1, 3, 17, 1000):
++            with self.subTest(num_blocks=num_blocks):
++                page_bytes = BLOCK_SIZE * NUM_KV_HEADS * (HEAD_SIZE + HEAD_SIZE_V) * 2
++                k_bytes, v_bytes = _split_kv_cache_bytes(num_blocks * page_bytes, HEAD_SIZE, HEAD_SIZE_V)
++                self.assertEqual(k_bytes, num_blocks * BLOCK_SIZE * NUM_KV_HEADS * HEAD_SIZE * 2)
++                self.assertEqual(v_bytes, num_blocks * BLOCK_SIZE * NUM_KV_HEADS * HEAD_SIZE_V * 2)
++                self.assertEqual(k_bytes + v_bytes, num_blocks * page_bytes)
 diff --git a/tests/ut/attention/test_fia_non_pa_inputs.py b/tests/ut/attention/test_fia_non_pa_inputs.py
 index 5c3fa9324..7b07856d1 100644
 --- a/tests/ut/attention/test_fia_non_pa_inputs.py
@@ -11,6 +265,151 @@ index 5c3fa9324..7b07856d1 100644
      impl.scale = 0.5
      impl.attn_type = AttentionType.DECODER
      impl.use_bnsd_kv_cache = False
+diff --git a/vllm_ascend/attention/attention_sink.py b/vllm_ascend/attention/attention_sink.py
+new file mode 100644
+index 000000000..a3dd117d7
+--- /dev/null
++++ b/vllm_ascend/attention/attention_sink.py
+@@ -0,0 +1,139 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++# This file is a part of the vllm-ascend project.
++#
++"""Attention backend for layers with static sink tokens (vLLM ``StaticSinkAttention``).
++
++The worker stores the K/V of the ``sink_len`` static sink tokens in blocks
++``1..num_sink_blocks`` of the layer's KV cache. Every request's block table is
++prefixed with those blocks and its KV length is extended by ``sink_len``, so the
++sink tokens are the first keys of each request. FIA's right-aligned causal mask
++(``sparse_mode=3``) then shows them to every query token of the request.
++"""
++
++import torch
++from vllm.config import VllmConfig
++from vllm.v1.attention.backend import AttentionMetadata
++from vllm.v1.kv_cache_interface import AttentionSpec, SinkFullAttentionSpec
++
++from vllm_ascend.attention.attention_v1 import (
++    AscendAttentionBackend,
++    AscendAttentionBackendImpl,
++    AscendAttentionMetadataBuilder,
++    AscendAttentionState,
++    AscendMetadata,
++)
++from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
++from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
++
++
++class AscendStaticSinkAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
++    """Prefix the sink blocks to the block table and extend the KV lengths."""
++
++    def __init__(
++        self,
++        kv_cache_spec: AttentionSpec,
++        layer_names: list[str],
++        vllm_config: VllmConfig,
++        device: torch.device,
++    ):
++        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++        assert isinstance(kv_cache_spec, SinkFullAttentionSpec), type(kv_cache_spec)
++        self.sink_len = kv_cache_spec.sink_len
++        self.block_size = kv_cache_spec.block_size
++        assert self.sink_len % self.block_size == 0, (self.sink_len, self.block_size)
++        self.num_sink_blocks = self.sink_len // self.block_size
++        # Allocated on the first build, once the runner's block table buffer
++        # exists. It is kept for the worker's lifetime so that captured graphs
++        # keep reading the block table they were captured with.
++        self.block_table_with_sink: torch.Tensor | None = None
++
++    def build(
++        self,
++        common_prefix_len: int,
++        common_attn_metadata: AscendCommonAttentionMetadata,
++        fast_build: bool = False,
++    ) -> AttentionMetadata:
++        # The common metadata is shared by every cache group, so hand a copy
++        # with the sink applied to the parent instead of modifying it.
++        return super().build(common_prefix_len, self._add_sink(common_attn_metadata), fast_build)
++
++    def _add_sink(self, common: AscendCommonAttentionMetadata) -> AscendCommonAttentionMetadata:
++        num_reqs = common.num_reqs
++        block_table = common.block_table_tensor
++        shape = (max(num_reqs, block_table.shape[0]), self.num_sink_blocks + block_table.shape[1])
++
++        if self.block_table_with_sink is None or tuple(self.block_table_with_sink.shape) != shape:
++            self.block_table_with_sink = torch.zeros(
++                shape,
++                dtype=block_table.dtype,
++                device=block_table.device,
++            )
++            # Block 0 is the null block; the sink K/V start at block 1.
++            self.block_table_with_sink[:, : self.num_sink_blocks] = torch.arange(
++                1,
++                self.num_sink_blocks + 1,
++                dtype=block_table.dtype,
++                device=block_table.device,
++            )
++        self.block_table_with_sink[:num_reqs, self.num_sink_blocks :] = block_table[:num_reqs]
++
++        def add_sink(lengths: torch.Tensor | None) -> torch.Tensor | None:
++            return None if lengths is None else lengths[:num_reqs] + self.sink_len
++
++        return common.replace(
++            seq_lens=add_sink(common.seq_lens),
++            seq_lens_cpu=add_sink(common.seq_lens_cpu),
++            _seq_lens_cpu=add_sink(common._seq_lens_cpu),
++            seq_lens_cpu_upper_bound=add_sink(common.seq_lens_cpu_upper_bound),
++            block_table_tensor=self.block_table_with_sink[:num_reqs],
++            max_seq_len=common.max_seq_len + self.sink_len,
++            # The sink K/V live only in the KV cache, so a prompt-only batch
++            # has to read through the block table as well.
++            attn_state=(
++                AscendAttentionState.PrefillCacheHit
++                if common.attn_state == AscendAttentionState.PrefillNoCache
++                else common.attn_state
++            ),
++        )
++
++
++class AscendStaticSinkAttentionBackendImpl(AscendAttentionBackendImpl):
++    def forward_impl(
++        self,
++        query: torch.Tensor,
++        key: torch.Tensor,
++        value: torch.Tensor,
++        kv_cache: tuple[torch.Tensor],
++        attn_metadata: AscendMetadata,
++        output: torch.Tensor,
++    ):
++        # Paged attention takes no block table, so the sink tokens are only
++        # reachable through FIA.
++        with attention_transfer_window():
++            if attn_metadata.num_actual_tokens == 0:
++                return output.zero_()
++
++            return self.forward_fused_infer_attention(query, key, value, attn_metadata, output, kv_cache)
++
++
++class AscendStaticSinkAttentionBackend(AscendAttentionBackend):
++    @staticmethod
++    def get_impl_cls() -> type["AscendStaticSinkAttentionBackendImpl"]:
++        return AscendStaticSinkAttentionBackendImpl
++
++    @staticmethod
++    def get_builder_cls() -> type["AscendStaticSinkAttentionMetadataBuilder"]:
++        return AscendStaticSinkAttentionMetadataBuilder
 diff --git a/vllm_ascend/attention/attention_v1.py b/vllm_ascend/attention/attention_v1.py
 index 0cacf72dc..2d7c7ff70 100644
 --- a/vllm_ascend/attention/attention_v1.py

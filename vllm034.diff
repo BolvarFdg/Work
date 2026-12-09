@@ -1,3 +1,45 @@
+diff --git a/tests/models/test_openpangu.py b/tests/models/test_openpangu.py
+new file mode 100644
+index 0000000000..493b7e76c0
+--- /dev/null
++++ b/tests/models/test_openpangu.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.model_executor.models.openpangu import OpenPanguSinkAttention
++
++ROPE_THETA = 25600000
++
++
++def _sink_attention_rope(config, default_vllm_config):
++    attn = OpenPanguSinkAttention.__new__(OpenPanguSinkAttention)
++    torch.nn.Module.__init__(attn)
++    attn.head_dim = 192
++    attn.qk_rope_dim = 64
++    attn.max_position_embeddings = 4096
++    attn._init_rotary_emb(config, None, None)
++    return attn.rotary_emb
++
++
++@pytest.mark.parametrize(
++    "config",
++    [
++        SimpleNamespace(rope_parameters={"rope_theta": ROPE_THETA}),
++        SimpleNamespace(rope_theta=ROPE_THETA),
++    ],
++    ids=["rope_parameters", "legacy_rope_theta"],
++)
++def test_sink_attention_rope_uses_config_theta(config, default_vllm_config):
++    rope = _sink_attention_rope(config, default_vllm_config)
++
++    assert rope.base == ROPE_THETA
++    assert rope.rotary_dim == 64
++    assert rope.is_neox_style is False
 diff --git a/vllm/model_executor/layers/attention/static_sink_attention.py b/vllm/model_executor/layers/attention/static_sink_attention.py
 index d8917de63a..f3d7b2edc6 100644
 --- a/vllm/model_executor/layers/attention/static_sink_attention.py
