@@ -1,0 +1,210 @@
+diff --git a/tests/ut/attention/test_fia_non_pa_inputs.py b/tests/ut/attention/test_fia_non_pa_inputs.py
+index 5c3fa9324..7b07856d1 100644
+--- a/tests/ut/attention/test_fia_non_pa_inputs.py
++++ b/tests/ut/attention/test_fia_non_pa_inputs.py
+@@ -22,6 +22,8 @@ def _make_impl(impl_cls=AscendAttentionBackendImpl):
+     impl.num_heads = 2
+     impl.num_kv_heads = 1
+     impl.head_size = 4
++    # Set by __init__ (and by forward from the attention layer).
++    impl.head_size_v = 4
+     impl.scale = 0.5
+     impl.attn_type = AttentionType.DECODER
+     impl.use_bnsd_kv_cache = False
+diff --git a/vllm_ascend/attention/attention_v1.py b/vllm_ascend/attention/attention_v1.py
+index 0cacf72dc..2d7c7ff70 100644
+--- a/vllm_ascend/attention/attention_v1.py
++++ b/vllm_ascend/attention/attention_v1.py
+@@ -92,6 +92,13 @@ class AscendAttentionBackend(AttentionBackend):
+     def get_builder_cls() -> type["AscendAttentionMetadataBuilder"]:
+         return AscendAttentionMetadataBuilder
+ 
++    @classmethod
++    def get_static_sink_backend_cls(cls, sink_len: int) -> type[AttentionBackend] | None:
++        # Imported lazily to avoid a circular import.
++        from vllm_ascend.attention.attention_sink import AscendStaticSinkAttentionBackend
++
++        return AscendStaticSinkAttentionBackend
++
+     @classmethod
+     def supports_pcp(cls) -> bool:
+         # vLLM checks this capability before instance-level PCP dispatch.
+@@ -563,6 +570,9 @@ class AscendAttentionBackendImpl(AttentionImpl):
+         self.is_pcp_decode_sharded = self.vllm_config.parallel_config.pcp_shard_decode_requests
+         self.num_heads = num_heads
+         self.head_size = head_size
++        # Width of one attention output head. It equals head_size unless the
++        # layer stores a V head of another width (see Attention.head_size_v).
++        self.head_size_v = head_size
+         self.scale = float(scale)
+         self.num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
+         self.hidden_size = self.num_heads * self.head_size
+@@ -1108,7 +1118,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
+                     sparse_mode=0 if is_decode else 3,
+                 )
+ 
+-            attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size)
++            attn_output = attn_output.view(num_tokens, self.num_heads, self.head_size_v)
+         output[:num_tokens] = attn_output[:num_tokens]
+         return output
+ 
+@@ -1165,7 +1175,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
+                 is_prefill_no_cache=False,
+                 sparse_mode=0 if decode_skips_mask else 3,
+             )
+-            output[:num_decode_tokens] = decode_out.view(num_decode_tokens, self.num_heads, self.head_size)
++            output[:num_decode_tokens] = decode_out.view(num_decode_tokens, self.num_heads, self.head_size_v)
+ 
+         # prefill part
+         if attn_metadata.num_prefills > 0:
+@@ -1196,7 +1206,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
+                 sparse_mode=3,
+             )
+             n_prefill = num_tokens - num_decode_tokens
+-            output[num_decode_tokens:num_tokens] = prefill_out.view(n_prefill, self.num_heads, self.head_size)
++            output[num_decode_tokens:num_tokens] = prefill_out.view(n_prefill, self.num_heads, self.head_size_v)
+         return output
+ 
+     def forward_paged_attention(
+@@ -1407,10 +1417,15 @@ class AscendAttentionBackendImpl(AttentionImpl):
+                 [2, num_blocks, block_size, num_kv_heads, head_size]
+             attn_metadata: Metadata for attention.
+         Returns:
+-            shape = [num_tokens, num_heads * head_size]
++            shape = [num_tokens, num_heads * head_size_v]
+         """
+         assert output is not None, "Output tensor must be provided."
+         self._layer_name = layer.layer_name
++        # Attention passes the layer's own output head width, which the
++        # constructor does not know about (it may differ from head_size).
++        layer_head_size_v = getattr(layer, "head_size_v", None)
++        if layer_head_size_v is not None:
++            self.head_size_v = layer_head_size_v
+ 
+         if output_scale is not None or output_block_scale is not None:
+             raise NotImplementedError("fused output quantization is not yet supported for AscendAttentionBackendImpl")
+diff --git a/vllm_ascend/core/kv_cache_placement.py b/vllm_ascend/core/kv_cache_placement.py
+index 522592744..e5ca17871 100644
+--- a/vllm_ascend/core/kv_cache_placement.py
++++ b/vllm_ascend/core/kv_cache_placement.py
+@@ -15,7 +15,7 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheSpec
+ from vllm_ascend.ascend_config import KVPPConfig
+ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+ from vllm_ascend.quantization.utils import enable_fa_quant
+-from vllm_ascend.utils import calc_split_factor, enable_sfa, kv_cache_spec_uses_packed_sfa_main_cache
++from vllm_ascend.utils import enable_sfa, kv_cache_spec_uses_packed_sfa_main_cache
+ 
+ # One buffer for the current layer and one for the next layer's prefetch.
+ KVPP_SCRATCH_BUFFER_COUNT = 2
+@@ -89,9 +89,13 @@ def build_kvpp_buffer_sizes(
+             dims = list(get_kvpp_attention_kv_dims(vllm_config, name, spec))
+             if not enable_sfa(vllm_config) and enable_fa_quant(vllm_config):
+                 factors = vllm_config.quant_config.get_kv_quant_split_factor(name, dims)
++                sizes.extend(int(spec.page_size_bytes // factor) for factor in factors)
+             else:
+-                factors = calc_split_factor(dims)
+-            sizes.extend(int(spec.page_size_bytes // factor) for factor in factors)
++                # Float factors (e.g. 320/192 for head sizes 192/128) floor one
++                # byte short, so split the page with integer arithmetic.
++                k_dim, v_dim = dims
++                k_bytes = spec.page_size_bytes * k_dim // (k_dim + v_dim)
++                sizes.extend((k_bytes, spec.page_size_bytes - k_bytes))
+         result[name] = tuple(sizes)
+     return result
+ 
+diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
+index bac7900b7..a24f0919c 100644
+--- a/vllm_ascend/worker/v2/attn_utils.py
++++ b/vllm_ascend/worker/v2/attn_utils.py
+@@ -109,7 +109,6 @@ from vllm_ascend.models.qwen4_exp.cache_config import (
+ from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
+ from vllm_ascend.quantization.utils import enable_fa_quant
+ from vllm_ascend.utils import (
+-    calc_split_factor,
+     enable_sfa,
+     get_kv_cache_tensor_layers,
+     is_c8_mxfp_kv_quant,
+@@ -781,6 +780,14 @@ def _align_up(value: int, alignment: int) -> int:
+     return (value + alignment - 1) // alignment * alignment
+ 
+ 
++def _split_kv_cache_bytes(total_bytes: int, k_dim: int, v_dim: int) -> tuple[int, int]:
++    """Split ``total_bytes`` between a K and a V cache of head sizes k_dim/v_dim."""
++    # Float factors (e.g. 320/192 for head sizes 192/128) floor one byte
++    # short, which leaves the cache short of a whole number of pages.
++    k_bytes = total_bytes * k_dim // (k_dim + v_dim)
++    return k_bytes, total_bytes - k_bytes
++
++
+ def _allocate_int8_cache_tensor(
+     numel: int,
+     alignment: int,
+@@ -1268,11 +1275,11 @@ def _allocate_kv_cache(
+                 if not getattr(layer_spec, "store_on_host", False):
+                     raise ValueError("Sparse KV offload cannot share a cache allocation with device-resident layers")
+                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+-                k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+                 layer_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
++                k_size, v_size = _split_kv_cache_bytes(layer_size, k_dim, v_dim)
+                 kv_cache_raw_tensors[layer_name] = allocate_kv_cache_tensors_for_sparse_kv_offload(
+-                    int(layer_size // k_factor),
+-                    int(layer_size // v_factor),
++                    k_size,
++                    v_size,
+                     alignment,
+                     get_tensor_model_parallel_rank(),
+                     get_ascend_config().sparse_kv_offload_config.keep_device_kv_cache,
+@@ -1315,10 +1322,10 @@ def _allocate_kv_cache(
+                 k_dim, v_dim = _get_attention_kv_cache_dims(layer_name, layer_spec)
+                 if enable_fa_quant(vllm_config):
+                     k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(layer_name, [k_dim, v_dim])
++                    k_size = int(layer_size // k_factor)
++                    v_size = int(layer_size // v_factor)
+                 else:
+-                    k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+-                k_size = int(layer_size // k_factor)
+-                v_size = int(layer_size // v_factor)
++                    k_size, v_size = _split_kv_cache_bytes(layer_size, k_dim, v_dim)
+                 k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
+                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
+                 kv_cache_raw_tensors[layer_name] = (k_tensor, v_tensor)
+@@ -1328,10 +1335,10 @@ def _allocate_kv_cache(
+                 k_factor, v_factor = vllm_config.quant_config.get_kv_quant_split_factor(
+                     example_layer_name, [k_dim, v_dim]
+                 )
++                k_size = int(kv_cache_tensor_size // k_factor)
++                v_size = int(kv_cache_tensor_size // v_factor)
+             else:
+-                k_factor, v_factor = calc_split_factor([k_dim, v_dim])
+-            k_size = int(kv_cache_tensor_size // k_factor)
+-            v_size = int(kv_cache_tensor_size // v_factor)
++                k_size, v_size = _split_kv_cache_bytes(kv_cache_tensor_size, k_dim, v_dim)
+             for layer_name in shared_names:
+                 k_tensor = _allocate_int8_cache_tensor(k_size, alignment, device)
+                 v_tensor = _allocate_int8_cache_tensor(v_size, alignment, device)
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index a5695db32..596ef5fb2 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -631,12 +631,20 @@ class NPUModelRunner(GPUModelRunner):
+         # Only target-model layers determine whether FIA is in use. This flag
+         # is used for adaptive verification handling.
+         draft_layer_names: set[str] = getattr(self.speculator, "draft_attn_layer_names", set())
++        # Imported lazily to avoid a circular import.
++        from vllm_ascend.attention.attention_sink import AscendStaticSinkAttentionBackend
++
+         # The speculator owns separate builders and graph buffers for these
+         # layers. Building them with target lengths submits unused schedules.
+         if draft_layer_names:
+             self.attn_groups = target_attn_groups_without_draft_flashmla(self.attn_groups, draft_layer_names)
+         self.use_fia = any(
+-            (group.backend is AscendAttentionBackend or group.backend is AscendMLABackend)
++            (
++                group.backend is AscendAttentionBackend
++                or group.backend is AscendMLABackend
++                # The static sink backend always runs FIA.
++                or group.backend is AscendStaticSinkAttentionBackend
++            )
+             and any(layer_name not in draft_layer_names for layer_name in group.layer_names)
+             for groups in self.attn_groups
+             for group in groups
