@@ -265,6 +265,73 @@ index 5c3fa9324..7b07856d1 100644
      impl.scale = 0.5
      impl.attn_type = AttentionType.DECODER
      impl.use_bnsd_kv_cache = False
+diff --git a/tests/ut/ops/test_rotary_embedding.py b/tests/ut/ops/test_rotary_embedding.py
+index 89883103f..f4c331ebe 100644
+--- a/tests/ut/ops/test_rotary_embedding.py
++++ b/tests/ut/ops/test_rotary_embedding.py
+@@ -725,3 +725,62 @@ class TestAscendMRotaryEmbeddingRotaryMode:
+ 
+         mock_npu_mrope.assert_called_once()
+         assert mock_npu_mrope.call_args.kwargs["rotary_mode"] == expected_mode
++
++
++class TestSharedCosSinBuffer:
++    """The runner-owned cos/sin buffer behind ``update_cos_sin``."""
++
++    @pytest.fixture(autouse=True)
++    def reset_buffer(self, monkeypatch):
++        import vllm_ascend.ops.rotary_embedding as rope_module
++
++        self.rope_module = rope_module
++        for name in ("_cos_mla", "_sin_mla", "_cos", "_sin", "_cos_sin_cache"):
++            monkeypatch.setattr(rope_module, name, None)
++
++    def test_update_fills_buffer_matching_the_rope_cache(self):
++        cache = torch.randn(MAX_POS, 64)
++        cos = torch.ones(1, 8, 1, 64)
++        sin = torch.zeros(1, 8, 1, 64)
++        positions = torch.tensor([0, 1, 2, 3])
++
++        self.rope_module._cos_sin_cache = cache
++        self.rope_module._cos = cos
++        self.rope_module._sin = sin
++        self.rope_module.update_cos_sin(positions)
++
++        expected_cos = cache[positions].view(4, 2, 32).repeat(1, 1, 2).chunk(2, dim=1)[0].squeeze(1)
++        expected_sin = cache[positions].view(4, 2, 32).repeat(1, 1, 2).chunk(2, dim=1)[1].squeeze(1)
++        assert torch.equal(cos[0, :4, 0], expected_cos)
++        assert torch.equal(sin[0, :4, 0], expected_sin)
++        assert torch.equal(sin[0, 4:, 0], torch.zeros(4, 64))
++
++    def test_update_skips_buffer_wider_than_the_rope_cache(self):
++        # A 72-wide head with 64 rope dims (Pangu) gets a config-derived buffer
++        # that no rope implementation reads; updating it must not fail.
++        self.rope_module._cos_sin_cache = torch.randn(MAX_POS, 64)
++        self.rope_module._cos = torch.ones(1, 8, 1, 72)
++        self.rope_module._sin = torch.zeros(1, 8, 1, 72)
++
++        self.rope_module.update_cos_sin(torch.arange(4))
++
++        assert torch.equal(self.rope_module._cos, torch.ones(1, 8, 1, 72))
++
++    def test_set_cos_and_sin_sizes_buffer_by_qk_rope_dim(self, monkeypatch):
++        from types import SimpleNamespace
++
++        vllm_config = SimpleNamespace(
++            model_config=SimpleNamespace(
++                use_mla=False,
++                get_head_size=lambda: 72,
++                hf_text_config=SimpleNamespace(qk_rope_dim=64),
++            ),
++            scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
++        )
++        monkeypatch.setattr(self.rope_module, "is_vl_model", lambda _config: False)
++        monkeypatch.setattr(self.rope_module, "has_rope", lambda _config: True)
++
++        self.rope_module.set_cos_and_sin(vllm_config, 4, 1, DTYPE, "cpu")
++
++        assert tuple(self.rope_module._cos.shape) == (1, 8, 1, 64)
++        assert tuple(self.rope_module._sin.shape) == (1, 8, 1, 64)
 diff --git a/vllm_ascend/attention/attention_sink.py b/vllm_ascend/attention/attention_sink.py
 new file mode 100644
 index 000000000..a3dd117d7
@@ -511,6 +578,35 @@ index 522592744..e5ca17871 100644
          result[name] = tuple(sizes)
      return result
  
+diff --git a/vllm_ascend/ops/rotary_embedding.py b/vllm_ascend/ops/rotary_embedding.py
+index 25cb47a1f..408312b80 100644
+--- a/vllm_ascend/ops/rotary_embedding.py
++++ b/vllm_ascend/ops/rotary_embedding.py
+@@ -88,6 +88,9 @@ def set_cos_and_sin(vllm_config, max_num_reqs, decode_token_per_req, dtype, devi
+             rope_dim = int(rope_dim * model_config.hf_text_config.partial_rotary_factor)
+         elif hasattr(model_config.hf_text_config, "rotary_dim"):
+             rope_dim = int(model_config.hf_text_config.rotary_dim)
++        elif hasattr(model_config.hf_text_config, "qk_rope_dim"):
++            # Decoupled RoPE (e.g. Pangu: 64 rope dims in a wider query head).
++            rope_dim = int(model_config.hf_text_config.qk_rope_dim)
+         _cos = torch.ones(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
+         _sin = torch.zeros(1, max_num_batched_tokens, 1, rope_dim, dtype=dtype, device=device)
+ 
+@@ -227,6 +230,14 @@ def update_cos_sin(positions):
+         return
+ 
+     num_tokens = positions.size(0)
++    # The buffer is sized from the model config before the model exists. A
++    # model whose rotary width is not derivable from it gets a mismatching
++    # buffer: each row written below is as wide as the cache's last dim.
++    # Only the rope implementations that read the slice need it, and they
++    # always match, so leave the buffer alone instead of failing.
++    if _cos.shape[-1] != _cos_sin_cache.shape[-1]:
++        return
++
+     _cos[:, :num_tokens] = (
+         _cos_sin_cache.index_select(0, positions).view(num_tokens, 2, -1).repeat(1, 1, 2).chunk(2, dim=-2)[0]
+     )
 diff --git a/vllm_ascend/worker/v2/attn_utils.py b/vllm_ascend/worker/v2/attn_utils.py
 index bac7900b7..a24f0919c 100644
 --- a/vllm_ascend/worker/v2/attn_utils.py
